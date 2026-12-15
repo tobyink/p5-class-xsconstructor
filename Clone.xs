@@ -399,42 +399,37 @@ sv_clone (pTHX_ SV* ref, HV* hseen, int depth, int rdepth, AV* weakrefs) {
             /* there are probably other types as well ...  */
             TRACEME(("magic type: %c\n", mg->mg_type));
 
-            /* PERL_MAGIC_ext: opaque XS data, handle before the mg_obj check
-             * since ext magic often has mg_obj == NULL (GH #27, GH #16) */
-            if ( mg->mg_type == '~' ) {
-#if defined(MGf_DUP) && defined(sv_magicext)
-                /* If the ext magic has a dup callback (e.g. Math::BigInt::GMP),
-                 * clone it properly via sv_magicext + svt_dup.
-                 * Otherwise skip it (e.g. DBI handles have no dup). */
-                if ( mg->mg_virtual && mg->mg_virtual->svt_dup && (mg->mg_flags & MGf_DUP) ) {
-                    MAGIC *new_mg;
-                    new_mg = sv_magicext( clone, mg->mg_obj, mg->mg_type, mg->mg_virtual, mg->mg_ptr, mg->mg_len );
-                    new_mg->mg_flags |= MGf_DUP;
-                    /* CLONE_PARAMS is NULL since we are not in a thread clone.
-                     * Known callers (e.g. Math::BigInt::GMP) ignore it. */
-                    mg->mg_virtual->svt_dup( aTHX_ new_mg, NULL );
-                }
-#endif
-                continue;
+            /* Copy only magic whose obj/ptr/len are plain data. Anything
+             * else (the utf8 cache, %ENV/%SIG/$0 process state, internal
+             * pointers, XS extension data '~', threads::shared 'n'/'N') is
+             * dropped from the clone. (CVE-2026-149919) */
+            switch ( mg->mg_type ) {
+                case PERL_MAGIC_tied:
+                case PERL_MAGIC_tiedelem:
+                case PERL_MAGIC_tiedscalar:
+                case PERL_MAGIC_qr:
+                case PERL_MAGIC_taint:
+                case PERL_MAGIC_vstring:
+                case PERL_MAGIC_regex_global:
+                case PERL_MAGIC_uvar:
+                    break;
+                default:
+                    continue;
             }
-
-            /* threads::shared uses tie magic ('P') with a threads::shared::tie
-             * object, and shared_scalar magic ('n'/'N') for scalars.
-             * Cloning these produces invalid tie objects that crash on access.
-             * Strip the sharing magic so hv_clone/av_clone can iterate through
-             * the tie to read the actual data. */
-            if ( mg->mg_type == PERL_MAGIC_shared_scalar || mg->mg_type == PERL_MAGIC_shared )
-                continue;
 
             /* Some mg_obj's can be null, don't bother cloning */
             if ( mg->mg_obj != NULL ) {
                 switch ( mg->mg_type ) {
                     case 'r': /* PERL_MAGIC_qr  */
+#if PERL_VERSION < 11
+                        /* mg_obj is a REGEXP* that sv_magic() does not reference:
+                         * take one; the qr vtable releases it with the clone. */
+                        { REGEXP *rx = (REGEXP *) mg->mg_obj; obj = (SV *) ReREFCNT_inc(rx); }
+#else
                         obj = mg->mg_obj;
+#endif
                         break;
                     case 't': /* PERL_MAGIC_taint */
-                    case '<': /* PERL_MAGIC_backref */
-                    case '@': /* PERL_MAGIC_arylen_p */
                         continue;
                         break;
                     case 'P': /* PERL_MAGIC_tied */
@@ -469,14 +464,6 @@ sv_clone (pTHX_ SV* ref, HV* hseen, int depth, int rdepth, AV* weakrefs) {
                     /* maybe we also want to clone the SV... */
                     /* if (mg_ptr) mg->mg_ptr = (char*) sv_clone(aTHX_ (SV*)mg->mg_ptr, hseen, -1); */
                 }
-                else if ( mg->mg_len == -1 && mg->mg_type == PERL_MAGIC_utf8 ) { /* copy the cache */
-                    if ( mg->mg_ptr ) {
-                        STRLEN *cache;
-                        Newxz( cache, PERL_MAGIC_UTF8_CACHESIZE * 2, STRLEN );
-                        mg_ptr = (char *) cache;
-                        Copy( mg->mg_ptr, mg_ptr, PERL_MAGIC_UTF8_CACHESIZE * 2, STRLEN );
-                    }
-                }
                 else if ( mg->mg_ptr != NULL) {
                     croak("Unsupported magic_ptr clone");
                 }
@@ -484,11 +471,20 @@ sv_clone (pTHX_ SV* ref, HV* hseen, int depth, int rdepth, AV* weakrefs) {
                 /* this is plain old magic, so do the same thing */
                 sv_magic( clone, obj, mg->mg_type, mg_ptr, mg->mg_len );
 
+                /* pos() keeps its byte-offset and zero-length-match flags */
+                if ( mg->mg_type == PERL_MAGIC_regex_global ) {
+                    MAGIC *nmg = mg_find( clone, PERL_MAGIC_regex_global );
+                    if ( nmg ) {
+#ifdef MGf_BYTES
+                        nmg->mg_flags |= mg->mg_flags & MGf_BYTES;
+#endif
+#ifdef MGf_MINMATCH
+                        nmg->mg_flags |= mg->mg_flags & MGf_MINMATCH;
+#endif
+                    }
+                }
             }
         }
-        /* major kludge - why does the vtable for a qr type need to be null? */
-        if (( mg = mg_find(clone, 'r') ))
-            mg->mg_virtual = (MGVTBL *) NULL;
     }
 
     /* 2: HASH/ARRAY  - (with 'internal' elements) */
