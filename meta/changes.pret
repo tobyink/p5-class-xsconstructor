@@ -270,3 +270,8 @@
 	changeset [
 		item "Adopt upstream Clone fixes and improvements."^^Bugfix;
 	].
+
+`Class-XSConstructor 0.023007 cpan:TOBYINK`
+	changeset [
+		item "Port the Clone 0.52 magic fix for CVE-2026-149919 to the embedded cloner: copy only plain-data magic (ties, qr, taint, vstring, pos, uvar) and drop the rest, including XS extension magic, the UTF-8 length cache and %ENV/%SIG binding. Reported by CPANSec (the CPAN Security Group)."^^SecurityFix;
+	].
